@@ -26,12 +26,15 @@ SECRET_TOKEN = os.getenv("SECRET_TOKEN")
 encoded_password = quote_plus(MONGODB_PASSWORD)
 MONGODB_URI = f"mongodb://{MONGODB_USER}:{encoded_password}@{MONGODB_HOST}:{MONGODB_PORT}"
 
-# Глобальні змінні, які будуть доступні в lifespan контексті
+# Глобальні змінні, які будуть доступні в lifespan контексті та інших функціях
 db_client = None
 db = None
 db_collection = None
 scheduler = None
 last_document = None
+
+# глобальна мапа: pair -> (scheduler, job_id, active_connections)
+schedulers: dict[str, dict] = {}
 
 # Створюємо асинхронну подію для сигналізації про нові дані
 new_data_event = asyncio.Event()
@@ -53,6 +56,7 @@ async def read_latest_document():
             if last_document is None or doc["_id"] != last_document["_id"]:
                 last_document = doc
                 print(f"Read new document: {doc['_id']}")
+                print(schedulers)
                 # Сигналізуємо WebSocket-у про нові дані
                 new_data_event.set()
                 #print(new_data_event)
@@ -87,6 +91,11 @@ async def lifespan(app: FastAPI):
     print("Application startup: Initializing resources...")
     db_client = AsyncIOMotorClient(MONGODB_URI, authSource=MONGODB_DATABASE, authMechanism="SCRAM-SHA-256")
     db = db_client[MONGODB_DATABASE]
+
+    #db_collection = db[MONGODB_COLLECTION]
+    #scheduler = AsyncIOScheduler()
+    #scheduler.add_job(read_latest_document, "interval", seconds=2)
+    #scheduler.start()
     
     yield  # Додаток працює тут
 
@@ -104,40 +113,47 @@ app = FastAPI(lifespan=lifespan)
 # Ендпоінт для WebSocket
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, pair: str = Query(...), token: str = Query(...)):
-    
-    global last_document, db, db_collection, scheduler
-    
-    # Запускаємо фонову задачу, коли є запит на ендпоінт
+    global schedulers, db, db_collection
+
     collection_name = "data_" + pair
     db_collection = db[collection_name]
 
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(read_latest_document, "interval", seconds=2)
-    scheduler.start()
-    
+    if pair not in schedulers:
+        scheduler = AsyncIOScheduler()
+        job = scheduler.add_job(read_latest_document, "interval", seconds=2)
+        scheduler.start()
+        schedulers[pair] = {
+            "scheduler": scheduler,
+            "job_id": job.id,
+            "connections": 0
+        }
+
+    schedulers[pair]["connections"] += 1
+
     if token != SECRET_TOKEN:
         await websocket.close(code=1008)
+        schedulers[pair]["connections"] -= 1
         return
-    
+
     await websocket.accept()
     try:
-        # Якщо вже є останній документ — відправимо одразу при підключенні
         if last_document:
             safe_doc = convert_document(last_document.copy())
             await websocket.send_json(safe_doc)
 
         while True:
-            # Чекаємо на подію new_data_event
             await new_data_event.wait()
-            
             if last_document:
                 safe_doc = convert_document(last_document.copy())
                 await websocket.send_json(safe_doc)
-            
-            # Скидаємо подію
             new_data_event.clear()
-            
+
     except WebSocketDisconnect:
-        print("Client disconnected")
-    except Exception as e:
-        print(f"Error in WebSocket communication: {e}")
+        print(f"Client disconnected from {pair}")
+    finally:
+        schedulers[pair]["connections"] -= 1
+        # Якщо більше немає клієнтів — прибираємо job і scheduler
+        if schedulers[pair]["connections"] <= 0:
+            schedulers[pair]["scheduler"].remove_job(schedulers[pair]["job_id"])
+            schedulers[pair]["scheduler"].shutdown(wait=False)
+            del schedulers[pair]
