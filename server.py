@@ -10,11 +10,12 @@ from contextlib import asynccontextmanager
 from bson import ObjectId
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+
 # Load .env file
 load_dotenv()
 
 MONGODB_DATABASE = os.getenv("MONGODB_DATABASE")
-MONGODB_COLLECTION = os.getenv("MONGODB_COLLECTION")
+#MONGODB_COLLECTION = os.getenv("MONGODB_COLLECTION")
 MONGODB_HOST = os.getenv("MONGODB_HOST", "localhost")
 MONGODB_PORT = int(os.getenv("MONGODB_PORT", 27017))
 MONGODB_USER = os.getenv("MONGODB_USER")
@@ -25,21 +26,13 @@ SECRET_TOKEN = os.getenv("SECRET_TOKEN")
 encoded_password = quote_plus(MONGODB_PASSWORD)
 MONGODB_URI = f"mongodb://{MONGODB_USER}:{encoded_password}@{MONGODB_HOST}:{MONGODB_PORT}"
 
-# MongoDB client
-'''client = AsyncIOMotorClient(
-    MONGODB_URI,
-    authSource=MONGODB_DATABASE,
-    authMechanism="SCRAM-SHA-256"
-)
-db = client[MONGODB_DATABASE]
-collection = db[MONGODB_COLLECTION]'''
-
-
 # Глобальні змінні, які будуть доступні в lifespan контексті
 db_client = None
+db = None
 db_collection = None
 scheduler = None
 last_document = None
+
 # Створюємо асинхронну подію для сигналізації про нові дані
 new_data_event = asyncio.Event()
 
@@ -47,7 +40,7 @@ async def read_latest_document():
     """
     Асинхронна функція для читання останнього документа з колекції.
     """
-    global last_document
+    global last_document, db_collection
     try:
         # Шукаємо документ за датою створення
         doc = await db_collection.find_one(sort=[("createdAt", -1)])
@@ -88,24 +81,21 @@ async def lifespan(app: FastAPI):
     Контекстний менеджер для управління життєвим циклом додатка.
     Запускає ресурси при старті та очищає їх при зупинці.
     """
-    global db_client, db_collection, scheduler
+    global db, db_client, scheduler
 
     # ---- Фаза запуску ----
     print("Application startup: Initializing resources...")
     db_client = AsyncIOMotorClient(MONGODB_URI, authSource=MONGODB_DATABASE, authMechanism="SCRAM-SHA-256")
     db = db_client[MONGODB_DATABASE]
-    db_collection = db[MONGODB_COLLECTION]
-
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(read_latest_document, "interval", seconds=2)
-    scheduler.start()
     
     yield  # Додаток працює тут
 
     # ---- Фаза завершення ----
     print("Application shutdown: Releasing resources...")
-    await scheduler.close()
-    db_client.close()
+    if scheduler is not None:
+        scheduler.shutdown(wait=False)
+    if db_client is not None:
+        db_client.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -114,6 +104,17 @@ app = FastAPI(lifespan=lifespan)
 # Ендпоінт для WebSocket
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, pair: str = Query(...), token: str = Query(...)):
+    
+    global last_document, db, db_collection, scheduler
+    
+    # Запускаємо фонову задачу, коли є запит на ендпоінт
+    collection_name = "data_" + pair
+    db_collection = db[collection_name]
+
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(read_latest_document, "interval", seconds=2)
+    scheduler.start()
+    
     if token != SECRET_TOKEN:
         await websocket.close(code=1008)
         return

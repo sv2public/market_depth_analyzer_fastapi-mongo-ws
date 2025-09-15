@@ -3,6 +3,7 @@ app_env/
 
 # Ігнорувати файли, пов'язані з середовищем розробки
 .vscode/
+*code-workspace
 
 # Ігнорувати файли, пов'язані з компільованими файлами .pyc 
 __pycache__/
@@ -13,11 +14,5 @@ logs/
 # Ігнорувати pystest cache
 .pytest_cache/
 
-# Ігнорувати Mailgun API-Key
-conf_mailgun.json
-
 # Ігнорувати .env
 .env
-
-# Ігнорувати файл проєкту VC
-*.code-workspace

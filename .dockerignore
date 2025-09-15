@@ -1,0 +1,8 @@
+.pytest_cache/
+**/__pycache__/
+.vscode/
+anythings_app.code-workspace
+app_env/
+app/logs/my_app.log
+.env
+.git
